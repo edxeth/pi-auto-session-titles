@@ -189,6 +189,8 @@ describe("automatic session naming", () => {
 		expect(prompt).toContain("read");
 		expect(prompt).toContain("src/auth/refresh-token.ts");
 		expect(prompt).not.toContain("secret hypothesis");
+		// Whole-session guidance belongs to /rename-session only.
+		expect(prompt).not.toContain("overall arc");
 	});
 
 	test("bounds title context and only includes allowlisted built-in paths", async () => {
@@ -323,12 +325,156 @@ describe("automatic session naming", () => {
 		await harness.invokeCommand("rename-session");
 
 		const prompt = harness.providerPrompts[0] ?? "";
-		// 24,000-char snippet cap plus the fixed prompt scaffold (~900 chars).
-		expect(prompt.length).toBeLessThan(25_000);
+		// A title needs a small, balanced sample, not a long transcript: the
+		// evidence stays under 8,000 characters plus the fixed prompt scaffold.
+		expect(prompt.length).toBeLessThan(9_000);
 		expect(prompt).toContain("Investigate the refresh token rotation bug, message 0");
+		expect(prompt).toContain("Investigate the refresh token rotation bug, message 298");
 		expect(prompt).toContain("Refresh token analysis step 299");
+		expect(prompt).not.toContain("Refresh token analysis step 297");
 		expect(prompt).toContain("omitted");
 		expect(harness.setNames).toEqual(["Fix refresh token handling"]);
+	});
+
+	test("manual rename samples user requests across the whole session, not only the tail", async () => {
+		const branch: unknown[] = [];
+		const topics = ["checkout flow", "invoice export", "search ranking"];
+		for (let index = 0; index < 240; index++) {
+			const topic = topics[Math.floor(index / 80)];
+			branch.push({ type: "message", message: { role: "user", content: `Work on the ${topic}, request ${index}` } });
+			branch.push({
+				type: "message",
+				message: { role: "assistant", content: [{ type: "text", text: `Progress on the ${topic} ${"notes ".repeat(300)}` }] },
+			});
+		}
+		const harness = createHarness({ branch });
+
+		await harness.invokeCommand("rename-session");
+
+		const prompt = harness.providerPrompts[0] ?? "";
+		// Opening goal, a middle-phase request, and the latest request all reach the model.
+		expect(prompt).toContain("Work on the checkout flow, request 0");
+		expect(prompt).toMatch(/Work on the invoice export, request \d+/);
+		expect(prompt).toContain("Work on the search ranking, request 239");
+		// Sampled requests keep session order.
+		const middle = prompt.search(/Work on the invoice export, request \d+/);
+		expect(prompt.indexOf("Work on the checkout flow, request 0")).toBeLessThan(middle);
+		expect(middle).toBeLessThan(prompt.indexOf("Work on the search ranking, request 239"));
+		// The model is told to name the whole session rather than the latest turn.
+		expect(prompt).toContain("overall arc");
+	});
+
+	test("manual rename sends every request when the session is short", async () => {
+		const harness = createHarness({
+			branch: [
+				{ type: "message", message: { role: "user", content: "Fix the login redirect" } },
+				{ type: "message", message: { role: "assistant", content: [{ type: "text", text: "Fixed the redirect." }] } },
+				{ type: "message", message: { role: "user", content: "Also add a regression test" } },
+				{ type: "message", message: { role: "assistant", content: [{ type: "text", text: "Added the test." }] } },
+				{ type: "message", message: { role: "user", content: "Now update the changelog" } },
+				{ type: "message", message: { role: "assistant", content: [{ type: "text", text: "Updated the changelog." }] } },
+			],
+		});
+
+		await harness.invokeCommand("rename-session");
+
+		const prompt = harness.providerPrompts[0] ?? "";
+		expect(prompt).toContain("Fix the login redirect");
+		expect(prompt).toContain("Also add a regression test");
+		expect(prompt).toContain("Now update the changelog");
+		expect(prompt).toContain("Updated the changelog.");
+		expect(prompt).not.toContain("Fixed the redirect.");
+		expect(prompt).not.toContain("omitted");
+	});
+
+	test("manual rename replaces loaded skill and file bodies with short labels", async () => {
+		const skillBody = `SKILL-BODY-SENTINEL ${"guidance ".repeat(400)}`;
+		const fileBody = `FILE-BODY-SENTINEL ${"content ".repeat(400)}`;
+		const harness = createHarness({
+			branch: [
+				{
+					type: "message",
+					message: {
+						role: "user",
+						content: `<skill name="pi-docs" location="/skills/pi-docs/SKILL.md">\n${skillBody}\n</skill>\n\nWork on the herdr prompt-state handoff`,
+					},
+				},
+				{ type: "message", message: { role: "assistant", content: [{ type: "text", text: "Read the handoff." }] } },
+				{
+					type: "message",
+					message: {
+						role: "user",
+						content: [{ type: "text", text: `<file name="/tmp/notes/handoff.md">\n${fileBody}\n</file>\nSummarize this file` }],
+					},
+				},
+			],
+		});
+
+		await harness.invokeCommand("rename-session");
+
+		const prompt = harness.providerPrompts[0] ?? "";
+		expect(prompt).not.toContain("SKILL-BODY-SENTINEL");
+		expect(prompt).not.toContain("FILE-BODY-SENTINEL");
+		expect(prompt).toContain("[Original request]: [skill: pi-docs] Work on the herdr prompt-state handoff");
+		expect(prompt).toContain("[file: handoff.md] Summarize this file");
+	});
+
+	test("manual rename removes the whole outer body of nested skill and file blocks", async () => {
+		const harness = createHarness({
+			branch: [
+				{
+					type: "message",
+					message: {
+						role: "user",
+						content:
+							'<skill name="outer" location="/skills/outer/SKILL.md">guide <skill name="inner" location="/skills/inner/SKILL.md">inner</skill> SKILL-OUTER-SENTINEL</skill>' +
+							'\n<file name="/tmp/archive.md">heading <file name="/tmp/inner.txt">inner</file> FILE-OUTER-SENTINEL</file>\nFix the login redirect',
+					},
+				},
+			],
+			titles: ["", ""],
+		});
+
+		await harness.invokeCommand("rename-session");
+
+		const prompt = harness.providerPrompts[0] ?? "";
+		expect(prompt).not.toContain("SKILL-OUTER-SENTINEL");
+		expect(prompt).not.toContain("FILE-OUTER-SENTINEL");
+		expect(prompt).toContain("[Original request]: [skill: outer] [file: archive.md] Fix the login redirect");
+		// The deterministic fallback uses only the user's own words.
+		expect(harness.setNames).toEqual(["fix the login redirect"]);
+	});
+
+	test("manual rename skips a label-only opening message even when the file name has brackets", async () => {
+		const harness = createHarness({
+			branch: [
+				{ type: "message", message: { role: "user", content: '<file name="/tmp/notes[1].md">\nbody\n</file>' } },
+				{ type: "message", message: { role: "assistant", content: [{ type: "text", text: "Read the notes." }] } },
+				{ type: "message", message: { role: "user", content: "Fix the login redirect" } },
+			],
+			titles: ["", ""],
+		});
+
+		await harness.invokeCommand("rename-session");
+
+		expect(harness.providerPrompts[0] ?? "").toContain("[Original request]: Fix the login redirect");
+		expect(harness.setNames).toEqual(["fix the login redirect"]);
+	});
+
+	test("manual rename ignores failed assistant replies as the latest reply", async () => {
+		const harness = createHarness({
+			branch: [
+				{ type: "message", message: { role: "user", content: "Fix the refresh token rotation bug" } },
+				{ type: "message", message: { role: "assistant", content: [{ type: "text", text: "Rotated tokens correctly." }], stopReason: "stop" } },
+				{ type: "message", message: { role: "assistant", content: [{ type: "text", text: "Provider overloaded partial" }], stopReason: "error" } },
+			],
+		});
+
+		await harness.invokeCommand("rename-session");
+
+		const prompt = harness.providerPrompts[0] ?? "";
+		expect(prompt).toContain("Rotated tokens correctly.");
+		expect(prompt).not.toContain("Provider overloaded partial");
 	});
 
 	test("does not use an errored assistant response as the agent summary", async () => {

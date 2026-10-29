@@ -17,7 +17,7 @@ This extension generates automatic session titles for [pi](https://github.com/ba
 - Pi completes automatic retries, compaction recovery, and queued continuation before automatic naming starts.
 - The extension uses the original request, the final response from the assistant, tool names, and relevant paths.
 - The extension does not change the title when you resume an existing session.
-- The `/rename-session` command regenerates the title from the full conversation.
+- The `/rename-session` command regenerates the title from the user's requests across the whole session.
 
 Before automatic naming is complete, the session has no explicit title. Pi shows the first user message in the session selector.
 
@@ -50,8 +50,16 @@ If you omit `autoSessionTitles.model`, the extension uses the default model of P
 
 ### `/rename-session`
 
-This command regenerates the session title from the current branch. It uses the full transcript between the user and the assistant.
-The transcript evidence is bounded: each message is capped at 1,500 characters and the total at 24,000 characters. The extension keeps the first message and the most recent messages, and replaces omitted middle turns with a marker.
+This command regenerates the session title from the current branch. The title describes the session as a whole, not only the latest work.
+
+The title model receives this evidence:
+
+- the original request: the first user message with the user's own words, up to 600 characters
+- an evenly spaced sample of the user's requests in between, in order, each up to 200 characters and 4,000 characters in total; a marker counts the requests left out
+- the latest user request, up to 600 characters
+- the latest successful assistant reply, up to 600 characters
+
+Older assistant replies are not sent: user requests state the goals, and long assistant text would crowd out the opening request. A loaded skill or an attached file stored inside a user message is replaced with a short label, such as `[skill: pi-docs]` or `[file: notes.md]`. The prompt tells the model to weight the overall arc of the requests more heavily than the latest request.
 
 When title generation fails, the warning names the reason: disabled configuration, a missing title model, authentication failure, a request timeout, a provider error, or output that failed title validation. Provider and credential errors are reduced to safe classifications (rate limit, credentials rejected, server error, network failure); raw error text, payloads, and credentials are never shown. On failure the current title is kept. `/name <title>` is the immediate workaround that sets a session name without AI.
 
@@ -85,7 +93,7 @@ A failed title request never produces a fallback title. The deterministic fallba
 - A bare skill invocation, such as `/skill:migrate`, is not the session goal.
 - Automatic naming relies on the work that the agent reports and the files that the agent touches.
 - The extension limits each context field and the total input for automatic naming.
-- The extension also limits the `/rename-session` transcript, so very large sessions do not exceed the title model's context window.
+- The extension also limits the `/rename-session` evidence to about 6,000 characters, so very large sessions do not exceed the title model's context window.
 - The extension stops a title-model request after 60 seconds.
 - The title request carries the Pi session id. OpenCode gateways route by session and reject requests without `x-opencode-session` (MissingSessionID).
 - The configured title model receives relevant paths. These paths can reveal project structure, but they do not contain file contents.
