@@ -654,6 +654,10 @@ export default function (pi: ExtensionAPI) {
 							signal: controller.signal,
 							// Pass the Pi session ID to the provider.
 							sessionId: ctx.sessionManager.getSessionId(),
+							// This side request shares the session ID; keep it from
+							// replacing the conversation's server-side continuation
+							// (Anthropic message threads).
+							disableContinuation: true,
 						},
 						)
 						.result(),

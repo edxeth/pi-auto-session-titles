@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
+import { normalizeContext, type AssistantMessage } from "@earendil-works/pi-ai";
+import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import autoSessionTitles from "../index";
 
@@ -35,6 +37,8 @@ function createHarness(
 		providerThrows?: string;
 		authThrows?: string;
 		sessionId?: string;
+		/** A real registry model and provider, used instead of the fake title provider. */
+		registry?: { model: unknown; provider: unknown };
 	} = {},
 ) {
 	const handlers = new Map<string, EventHandler[]>();
@@ -78,9 +82,10 @@ function createHarness(
 			getLeafId: () => "leaf-1",
 		},
 		modelRegistry: {
-			find: () => (options.registryMiss ? undefined : { provider: "test", id: "title-model" }),
+			find: () => (options.registryMiss ? undefined : (options.registry?.model ?? { provider: "test", id: "title-model" })),
 			getProvider: () =>
-				options.providerMiss
+				options.registry?.provider ??
+				(options.providerMiss
 					? undefined
 					: {
 						streamSimple: (
@@ -106,7 +111,7 @@ function createHarness(
 								},
 							};
 						},
-					},
+					}),
 			getApiKeyAndHeaders: async () => {
 				if (options.authThrows) throw new Error(options.authThrows);
 				return options.auth ?? { ok: true, apiKey: "test-key" };
@@ -1042,5 +1047,73 @@ describe("rename-session failure diagnostics", () => {
 
 		expect(harness.setNames).toEqual([]);
 		expect(harness.notifications).toEqual([]);
+	});
+});
+
+describe("provider continuation state", () => {
+	// Pi 1.5.1+ continues Anthropic conversations through server-side message
+	// threads keyed by the session ID. A title request shares that ID, so it
+	// must not replace the thread of the real conversation (pi-ai
+	// StreamOptions.disableContinuation).
+	test("a title request leaves the session's Anthropic message thread to the conversation", async () => {
+		const sessionId = `thread-session-${crypto.randomUUID()}`;
+		const threads: unknown[] = [];
+		let replies = 0;
+		const server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(request) {
+				const body = (await request.json()) as { model: string; thread?: unknown };
+				threads.push(body.thread);
+				replies++;
+				const text = replies === 2 ? '{"title":"Fix refresh token rotation"}' : "Done.";
+				const events = [
+					{ type: "message_start", message: { id: `msg_${replies}`, type: "message", role: "assistant", model: body.model, content: [], stop_reason: null, usage: { input_tokens: 1, output_tokens: 0 } } },
+					{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+					{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text } },
+					{ type: "content_block_stop", index: 0 },
+					{ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } },
+					{ type: "message_stop" },
+				];
+				return new Response(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), {
+					headers: { "Content-Type": "text/event-stream" },
+				});
+			},
+		});
+		const restore = useSettingsFixture("empty");
+
+		try {
+			const provider = anthropicProvider();
+			const baseModel = provider.getModels()[0];
+			if (!baseModel) throw new Error("anthropic provider has no models for this regression test");
+			const model = { ...baseModel, baseUrl: server.url.toString().replace(/\/$/, ""), compat: { ...baseModel.compat, supportsMessageThreads: true } };
+			const streamOptions = { apiKey: "local-test-key", sessionId, signal: AbortSignal.timeout(5_000) };
+			const opening = { role: "user" as const, content: "Fix the refresh token rotation bug", timestamp: 0 };
+
+			const reply: AssistantMessage = await provider.streamSimple(model, normalizeContext({ messages: [opening] }), streamOptions).result();
+			expect(reply.stopReason).toBe("stop");
+
+			const harness = createHarness({
+				sessionId,
+				registry: { model, provider },
+				branch: [
+					{ type: "message", message: opening },
+					{ type: "message", message: reply },
+				],
+			});
+			await harness.invokeCommand("rename-session");
+			expect(harness.setNames).toEqual(["Fix refresh token rotation"]);
+
+			const next = { role: "user" as const, content: "Also add a test", timestamp: 1 };
+			const followUp = await provider.streamSimple(model, normalizeContext({ messages: [opening, reply, next] }), streamOptions).result();
+			expect(followUp.stopReason).toBe("stop");
+
+			// The conversation's next request continues its own reply, not the title reply.
+			expect(threads[0]).toEqual({ type: "create" });
+			expect(threads[2]).toEqual({ type: "continue", previous_message_id: "msg_1" });
+		} finally {
+			restore();
+			await server.stop(true);
+		}
 	});
 });
