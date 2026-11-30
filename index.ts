@@ -25,6 +25,7 @@ const MAX_SAMPLED_REQUESTS_LENGTH = 4000;
 const SAMPLED_REQUEST_LINE_RESERVE = 9 + MAX_SAMPLED_REQUEST_LENGTH + 26 + 4;
 const TITLE_REQUEST_TIMEOUT_MS = 60_000;
 const DEFAULT_TITLE_THINKING_LEVEL: ThinkingLevel = "minimal";
+const FAILURE_WIDGET_KEY = "auto-session-titles";
 
 type ThinkingLevel = "minimal" | "low" | "medium" | "high" | "xhigh";
 type ModelRef = { provider: string; modelId: string; thinkingLevel?: ThinkingLevel };
@@ -258,6 +259,32 @@ function describeTitleFailure(failure: TitleFailure): string {
 	}
 	const unhandled: never = failure;
 	return `Unhandled title failure: ${String(unhandled)}`;
+}
+
+// Next step for the user. /name always works because it needs no title model.
+function titleFailureAdvice(failure: TitleFailure): string {
+	switch (failure._tag) {
+		case "disabled":
+			return "Set autoSessionTitles.enabled to true, or name the session with /name <title>.";
+		case "noModel":
+			return "Check autoSessionTitles in settings.json, then retry with /rename-session, or name the session with /name <title>.";
+		case "auth":
+			return "Check the provider credentials, then retry with /rename-session, or name the session with /name <title>.";
+		case "timeout":
+		case "providerError":
+		case "invalidTitle":
+			return "Retry with /rename-session, or name the session with /name <title>.";
+		case "noEvidence":
+			return "Send a request first, or name the session with /name <title>.";
+		case "protectedTitle":
+			return "Use /name <title> to replace it.";
+	}
+	const unhandled: never = failure;
+	return `Unhandled title failure: ${String(unhandled)}`;
+}
+
+function titleFailureWidgetLines(failure: TitleFailure): string[] {
+	return [`Session title not generated: ${describeTitleFailure(failure)}. ${titleFailureAdvice(failure)}`];
 }
 
 function userIntent(rawInput: string): string {
@@ -572,6 +599,9 @@ export default function (pi: ExtensionAPI) {
 	let firstRunStarted = false;
 	let finalAssistantText = "";
 	let sessionFile: string | undefined;
+	// The failure warning above the editor stays until the session is named or left.
+	let failureWidgetShown = false;
+	let leavingSession = false;
 	const tools = new Set<string>();
 	const paths = new Set<string>();
 
@@ -730,6 +760,18 @@ export default function (pi: ExtensionAPI) {
 		}
 	}
 
+	function showFailureWidget(ctx: ExtensionContext, failure: TitleFailure) {
+		// One key, so a later failure replaces the line instead of adding one.
+		ctx.ui.setWidget(FAILURE_WIDGET_KEY, titleFailureWidgetLines(failure), { placement: "aboveEditor" });
+		failureWidgetShown = true;
+	}
+
+	function clearFailureWidget(ctx: ExtensionContext) {
+		if (!failureWidgetShown) return;
+		ctx.ui.setWidget(FAILURE_WIDGET_KEY, undefined);
+		failureWidgetShown = false;
+	}
+
 	async function runTitleOnce(ctx: ExtensionContext, evidence: TitleEvidence, sessionInfoId: string | undefined) {
 		if (done) return;
 		done = true;
@@ -739,14 +781,23 @@ export default function (pi: ExtensionAPI) {
 			if (!evidence.snippet) return;
 
 			const result = await generateTitle(ctx, evidence, "firstRequest");
+			// A result for another session, or for a session that the user
+			// named or cleared meanwhile, is stale: drop it silently.
 			if (
-				result.ok &&
-				ctx.sessionManager.getSessionFile() === sessionFile &&
-				!ctx.sessionManager.getSessionName() &&
-				latestSessionInfoId(ctx) === sessionInfoId
+				ctx.sessionManager.getSessionFile() !== sessionFile ||
+				ctx.sessionManager.getSessionName() ||
+				latestSessionInfoId(ctx) !== sessionInfoId
 			) {
-				pi.setSessionName(result.title);
+				return;
 			}
+			if (result.ok) {
+				pi.setSessionName(result.title);
+				return;
+			}
+			// Disabled naming is the user's choice, not a failure. A session
+			// being left has no editor to show the warning above.
+			if (result.failure._tag === "disabled" || leavingSession) return;
+			showFailureWidget(ctx, result.failure);
 		} catch {
 			// Leave the existing title unchanged on failure.
 		}
@@ -757,6 +808,11 @@ export default function (pi: ExtensionAPI) {
 		handler: async (_args, ctx) => {
 			const result = await generateTitle(ctx, buildConversationEvidence(ctx), "wholeSession");
 			if (!result.ok) {
+				// A retry after an automatic failure updates that warning line.
+				if (failureWidgetShown) {
+					showFailureWidget(ctx, result.failure);
+					return;
+				}
 				ctx.ui.notify(
 					`Could not generate a session title: ${describeTitleFailure(result.failure)}. Use /name <title> to set one directly.`,
 					"warning",
@@ -764,6 +820,7 @@ export default function (pi: ExtensionAPI) {
 				return;
 			}
 			pi.setSessionName(result.title);
+			clearFailureWidget(ctx);
 			ctx.ui.notify(`Session renamed: ${result.title}`, "info");
 		},
 	});
@@ -775,12 +832,15 @@ export default function (pi: ExtensionAPI) {
 		firstRunStarted = false;
 		finalAssistantText = "";
 		sessionFile = ctx.sessionManager.getSessionFile();
+		failureWidgetShown = false;
+		leavingSession = false;
 		tools.clear();
 		paths.clear();
 	});
 
-	pi.on("session_info_changed", () => {
+	pi.on("session_info_changed", (event, ctx) => {
 		done = true;
+		if (event.name) clearFailureWidget(ctx);
 	});
 
 	pi.on("input", (event) => {
@@ -823,8 +883,10 @@ export default function (pi: ExtensionAPI) {
 		});
 	});
 
-	pi.on("session_shutdown", async () => {
+	pi.on("session_shutdown", async (_event, ctx) => {
+		leavingSession = true;
 		if (pendingTitle) await pendingTitle;
 		done = true;
+		clearFailureWidget(ctx);
 	});
 }

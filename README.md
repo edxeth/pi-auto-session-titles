@@ -21,6 +21,19 @@ This extension generates automatic session titles for [pi](https://github.com/ba
 
 Before automatic naming is complete, the session has no explicit title. Pi shows the first user message in the session selector.
 
+### When automatic naming fails
+
+If automatic naming cannot produce a title, the extension shows one warning line above the editor. The line names the safe reason and the next step, for example:
+
+> Session title not generated: no title model is available (model "zai/glm-5v-turbo" is not in the model registry). Check autoSessionTitles in settings.json, then retry with /rename-session, or name the session with /name <title>.
+
+- The warning stays above the editor while the chat scrolls. It has no timer.
+- The warning goes away when the session gets a title, through `/name <title>`, a successful `/rename-session`, or another extension. It also goes away when you leave the session.
+- Clearing the name does not remove the warning.
+- A failed `/rename-session` retry replaces the reason on the same line. It does not add a chat warning.
+- Automatic naming runs once per session, so later turns do not repeat the warning or the title request.
+- No warning appears when `autoSessionTitles.enabled` is `false`, or when the result arrives after you named the session, cleared its name, switched sessions, or started to leave the session.
+
 ## Install
 
 ```bash
@@ -61,7 +74,7 @@ The title model receives this evidence:
 
 Older assistant replies are not sent: user requests state the goals, and long assistant text would crowd out the opening request. A loaded skill or an attached file stored inside a user message is replaced with a short label, such as `[skill: pi-docs]` or `[file: notes.md]`. The prompt tells the model to weight the overall arc of the requests more heavily than the latest request.
 
-When title generation fails, the warning names the reason: disabled configuration, a missing title model, authentication failure, a request timeout, a provider error, or output that failed title validation. Provider and credential errors are reduced to safe classifications (rate limit, credentials rejected, server error, network failure); raw error text, payloads, and credentials are never shown. On failure the current title is kept. `/name <title>` is the immediate workaround that sets a session name without AI.
+When title generation fails, the warning names the reason: disabled configuration, a missing title model, authentication failure, a request timeout, a provider error, or output that failed title validation. Provider and credential errors are reduced to safe classifications (rate limit, credentials rejected, server error, network failure); raw error text, payloads, and credentials are never shown. On failure the current title is kept. `/name <title>` is the immediate workaround that sets a session name without AI. Without an automatic-naming warning above the editor, the failure appears as a chat warning. With that warning shown, the failure updates the warning line instead.
 
 A failed title request never produces a fallback title. The deterministic fallback (the opening message's first words) applies only when the title model answered but its output failed validation.
 
@@ -103,6 +116,7 @@ A failed title request never produces a fallback title. The deterministic fallba
 - An invalid title (over length, over word count, incomplete ending, or ungrounded) triggers one regeneration. The retry prompt names the rejected title and the reason.
 - If regeneration still fails, the deterministic fallback applies: the opening message's first words, capped in length. Code never truncates a model title as the primary enforcement.
 - A failed title request (provider error, timeout, missing model, authentication) never produces a fallback title; the existing title is kept.
+- A failed automatic naming attempt shows a warning line above the editor until the session gets a title or you leave it.
 - The configuration for the title model uses `autoSessionTitles.provider`, `autoSessionTitles.model`, and `autoSessionTitles.thinkingLevel` in `~/.pi/agent/settings.json`.
 
 ## Development

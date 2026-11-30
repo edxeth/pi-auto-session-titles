@@ -48,6 +48,9 @@ function createHarness(
 	const providerSignals: Array<AbortSignal | undefined> = [];
 	const providerSessionIds: Array<string | undefined> = [];
 	const notifications: Array<{ message: string; level: string }> = [];
+	/** Lines each widget key shows now; a cleared widget has no entry. */
+	const widgets = new Map<string, string[]>();
+	let widgetUpdates = 0;
 	let sessionName: string | undefined;
 	const entries: unknown[] = [];
 	let releaseDeferredTitle: (() => void) | undefined;
@@ -121,6 +124,15 @@ function createHarness(
 			notify(message: string, level: string) {
 				notifications.push({ message, level });
 			},
+			setWidget(key: string, content: string[] | undefined, widgetOptions?: { placement?: string }) {
+				widgetUpdates++;
+				if (content === undefined) {
+					widgets.delete(key);
+					return;
+				}
+				if (widgetOptions?.placement === "belowEditor") throw new Error("title warnings belong above the editor");
+				widgets.set(key, content);
+			},
 		},
 	} as unknown as ExtensionContext;
 
@@ -132,6 +144,14 @@ function createHarness(
 		providerSessionIds,
 		notifications,
 		setNames,
+		widgets,
+		get widgetUpdates() {
+			return widgetUpdates;
+		},
+		/** Change the fake provider's behavior for later requests. */
+		setOptions(patch: Partial<typeof options>) {
+			Object.assign(options, patch);
+		},
 		releaseTitle() {
 			releaseDeferredTitle?.();
 		},
@@ -1026,27 +1046,208 @@ describe("rename-session failure diagnostics", () => {
 		expect(harness.setNames).toEqual([]);
 		expect(warning(harness)).toContain("Ralph loop");
 	});
+});
 
-	test("automatic naming stays silent and unset when the provider errors", async () => {
-		const harness = createHarness({ providerStopReason: "error", providerErrorMessage: "429 rate limit exceeded" });
+describe("automatic naming failure warning above the editor", () => {
+	const SENTINEL = "SECRET-TOKEN-DO-NOT-ECHO";
+	const renameBranch = [
+		{ type: "message", message: { role: "user", content: "Investigate refresh token handling" } },
+		{ type: "message", message: { role: "assistant", content: [{ type: "text", text: "Found refresh token reuse." }] } },
+	];
 
-		await harness.emit("session_start", { type: "session_start", reason: "startup" });
-		await harness.emit("input", {
-			type: "input",
-			text: "Investigate refresh token handling",
-			source: "interactive",
-			streamingBehavior: undefined,
-		});
+	type Harness = ReturnType<typeof createHarness>;
+
+	async function runTurn(harness: Harness, text = "Investigate refresh token handling") {
+		await harness.emit("input", { type: "input", text, source: "interactive", streamingBehavior: undefined });
 		await harness.emit("agent_start", { type: "agent_start" });
 		await harness.emit("agent_end", {
 			type: "agent_end",
 			messages: [{ role: "assistant", content: [{ type: "text", text: "Found refresh token reuse." }], stopReason: "stop" }],
 		});
 		await harness.emit("agent_settled", { type: "agent_settled" });
-		await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+	}
+
+	/** Wait until the automatic attempt started by agent_settled has finished. */
+	async function settle() {
+		for (let tick = 0; tick < 20; tick++) await Promise.resolve();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+	}
+
+	/** Every line shown above the editor, across widget keys. */
+	function shownLines(harness: Harness): string[] {
+		return [...harness.widgets.values()].flat();
+	}
+
+	// Issue #4: a missing title model left the session unnamed without any warning.
+	test("a missing title model shows one warning above the editor that a later turn does not repeat", async () => {
+		const restore = useSettingsFixture("empty");
+		const harness = createHarness({ registryMiss: true });
+
+		try {
+			await harness.emit("session_start", { type: "session_start", reason: "startup" });
+			await runTurn(harness);
+			await settle();
+			const afterFirstTurn = shownLines(harness);
+			const updatesAfterFirstTurn = harness.widgetUpdates;
+			await runTurn(harness, "Also add a regression test");
+			await settle();
+
+			expect(harness.setNames).toEqual([]);
+			expect(afterFirstTurn).toHaveLength(1);
+			expect(afterFirstTurn[0]).toContain("no title model is available");
+			expect(afterFirstTurn[0]).toContain("autoSessionTitles");
+			expect(afterFirstTurn[0]).toContain("/rename-session");
+			// The warning lives above the editor, not as chat lines that scroll away.
+			expect(harness.notifications).toEqual([]);
+			expect(shownLines(harness)).toEqual(afterFirstTurn);
+			expect(harness.widgetUpdates).toBe(updatesAfterFirstTurn);
+		} finally {
+			restore();
+		}
+	});
+
+	test("a provider error shows the safe classified reason and never the raw provider text", async () => {
+		const harness = createHarness({
+			providerStopReason: "error",
+			providerErrorMessage: `${SENTINEL} 429 rate limit exceeded, retry after 30s`,
+		});
+
+		await harness.emit("session_start", { type: "session_start", reason: "startup" });
+		await runTurn(harness);
+		await settle();
 
 		expect(harness.setNames).toEqual([]);
+		const lines = shownLines(harness);
+		expect(lines).toHaveLength(1);
+		expect(lines[0]).toContain("rate limited");
+		expect(lines[0]).toContain("/rename-session");
+		expect(lines[0]).not.toContain(SENTINEL);
+		expect(lines[0]).not.toContain("retry after 30s");
 		expect(harness.notifications).toEqual([]);
+	});
+
+	test("disabled automatic titles show no warning", async () => {
+		const restore = useSettingsFixture("disabled");
+		const harness = createHarness();
+
+		try {
+			await harness.emit("session_start", { type: "session_start", reason: "startup" });
+			await runTurn(harness);
+			await settle();
+		} finally {
+			restore();
+		}
+
+		expect(harness.setNames).toEqual([]);
+		expect(harness.widgetUpdates).toBe(0);
+		expect(harness.notifications).toEqual([]);
+	});
+
+	test("a failure that arrives after the user named the session shows no warning", async () => {
+		const harness = createHarness({ deferTitle: true, providerStopReason: "error", providerErrorMessage: "503 service unavailable" });
+
+		await harness.emit("session_start", { type: "session_start", reason: "startup" });
+		await runTurn(harness);
+		harness.recordSessionInfo("manual-name", "Refresh token work");
+		await harness.emit("session_info_changed", { type: "session_info_changed", name: "Refresh token work" });
+		harness.releaseTitle();
+		await settle();
+
+		expect(harness.widgetUpdates).toBe(0);
+		expect(harness.notifications).toEqual([]);
+	});
+
+	test("a failure that arrives while the session is being left shows no warning", async () => {
+		const harness = createHarness({ deferTitle: true, providerStopReason: "error", providerErrorMessage: "503 service unavailable" });
+
+		await harness.emit("session_start", { type: "session_start", reason: "startup" });
+		await runTurn(harness);
+		const shutdown = harness.emit("session_shutdown", { type: "session_shutdown", reason: "new" });
+		harness.releaseTitle();
+		await shutdown;
+
+		expect(shownLines(harness)).toEqual([]);
+		expect(harness.widgetUpdates).toBe(0);
+	});
+
+	test("the warning stays when the name is cleared and goes when the session is named", async () => {
+		const harness = createHarness({ providerStopReason: "error", providerErrorMessage: "503 service unavailable" });
+
+		await harness.emit("session_start", { type: "session_start", reason: "startup" });
+		await runTurn(harness);
+		await settle();
+		expect(shownLines(harness)).toHaveLength(1);
+
+		await harness.emit("session_info_changed", { type: "session_info_changed", name: undefined });
+		expect(shownLines(harness)).toHaveLength(1);
+
+		// /name <title> reaches the extension as session_info_changed.
+		await harness.emit("session_info_changed", { type: "session_info_changed", name: "Refresh token work" });
+		expect(shownLines(harness)).toEqual([]);
+	});
+
+	test("the warning goes when the session is left", async () => {
+		const harness = createHarness({ providerStopReason: "error", providerErrorMessage: "503 service unavailable" });
+
+		await harness.emit("session_start", { type: "session_start", reason: "startup" });
+		await runTurn(harness);
+		await settle();
+		expect(shownLines(harness)).toHaveLength(1);
+
+		await harness.emit("session_shutdown", { type: "session_shutdown", reason: "resume" });
+
+		expect(shownLines(harness)).toEqual([]);
+	});
+
+	test("a failed /rename-session retry updates the same warning line instead of adding a chat warning", async () => {
+		const harness = createHarness({ providerStopReason: "error", providerErrorMessage: "503 service unavailable" });
+
+		await harness.emit("session_start", { type: "session_start", reason: "startup" });
+		await runTurn(harness);
+		// The branch holds the first turn once it has run.
+		harness.setOptions({ branch: renameBranch });
+		await settle();
+		expect(shownLines(harness)[0]).toContain("server error");
+
+		harness.setOptions({ providerStopReason: undefined, providerErrorMessage: undefined, providerThrows: `${SENTINEL} fetch failed` });
+		await harness.invokeCommand("rename-session");
+
+		const lines = shownLines(harness);
+		expect(lines).toHaveLength(1);
+		expect(lines[0]).toContain("network request failed");
+		expect(lines[0]).not.toContain("server error");
+		expect(lines[0]).not.toContain(SENTINEL);
+		expect(harness.notifications).toEqual([]);
+		expect(harness.setNames).toEqual([]);
+	});
+
+	test("a successful /rename-session retry names the session and removes the warning", async () => {
+		const harness = createHarness({ providerStopReason: "error", providerErrorMessage: "503 service unavailable" });
+
+		await harness.emit("session_start", { type: "session_start", reason: "startup" });
+		await runTurn(harness);
+		// The branch holds the first turn once it has run.
+		harness.setOptions({ branch: renameBranch });
+		await settle();
+		expect(shownLines(harness)).toHaveLength(1);
+
+		harness.setOptions({ providerStopReason: undefined, providerErrorMessage: undefined });
+		await harness.invokeCommand("rename-session");
+
+		expect(harness.setNames).toEqual(["Fix refresh token handling"]);
+		expect(shownLines(harness)).toEqual([]);
+		expect(harness.notifications).toEqual([{ message: "Session renamed: Fix refresh token handling", level: "info" }]);
+	});
+
+	test("a standalone /rename-session failure warns in the chat and leaves the editor area alone", async () => {
+		const harness = createHarness({ providerStopReason: "error", providerErrorMessage: "503 service unavailable", branch: renameBranch });
+
+		await harness.invokeCommand("rename-session");
+
+		expect(harness.widgetUpdates).toBe(0);
+		expect(harness.notifications).toHaveLength(1);
+		expect(harness.notifications[0]?.level).toBe("warning");
+		expect(harness.notifications[0]?.message).toContain("Could not generate a session title");
 	});
 });
 
