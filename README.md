@@ -30,7 +30,7 @@ If automatic naming cannot produce a title, the extension shows one warning line
 - The warning stays above the editor while the chat scrolls. It has no timer.
 - The warning goes away when the session gets a title, through `/name <title>`, a successful `/rename-session`, or another extension. It also goes away when you leave the session.
 - Clearing the name does not remove the warning.
-- A failed `/rename-session` retry replaces the reason on the same line. It does not add a chat warning.
+- A failed `/rename-session` retry replaces the reason on the same line. If the reason is the same as before, the line does not change, so a short chat warning says that the retry failed.
 - Automatic naming runs once per session, so later turns do not repeat the warning or the title request.
 - No warning appears when `autoSessionTitles.enabled` is `false`, or when the result arrives after you named the session, cleared its name, switched sessions, or started to leave the session.
 
@@ -74,7 +74,7 @@ The title model receives this evidence:
 
 Older assistant replies are not sent: user requests state the goals, and long assistant text would crowd out the opening request. A loaded skill or an attached file stored inside a user message is replaced with a short label, such as `[skill: pi-docs]` or `[file: notes.md]`. The prompt tells the model to weight the overall arc of the requests more heavily than the latest request.
 
-When title generation fails, the warning names the reason: disabled configuration, a missing title model, authentication failure, a request timeout, a provider error, or output that failed title validation. Provider and credential errors are reduced to safe classifications (rate limit, credentials rejected, server error, network failure); raw error text, payloads, and credentials are never shown. On failure the current title is kept. `/name <title>` is the immediate workaround that sets a session name without AI. Without an automatic-naming warning above the editor, the failure appears as a chat warning. With that warning shown, the failure updates the warning line instead.
+When title generation fails, the warning names the reason: disabled configuration, a missing title model, authentication failure, a request timeout, a provider error, or output that failed title validation. Provider and credential errors are reduced to safe classifications (rate limit, credentials rejected, server error, network failure); raw error text, payloads, and credentials are never shown. On failure the current title is kept. `/name <title>` is the immediate workaround that sets a session name without AI. Without an automatic-naming warning above the editor, the failure appears as a chat warning. With that warning shown, the failure updates the warning line instead, or adds a short chat warning when the reason has not changed.
 
 A failed title request never produces a fallback title. The deterministic fallback (the opening message's first words) applies only when the title model answered but its output failed validation.
 

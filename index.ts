@@ -283,8 +283,8 @@ function titleFailureAdvice(failure: TitleFailure): string {
 	return `Unhandled title failure: ${String(unhandled)}`;
 }
 
-function titleFailureWidgetLines(failure: TitleFailure): string[] {
-	return [`Session title not generated: ${describeTitleFailure(failure)}. ${titleFailureAdvice(failure)}`];
+function titleFailureWidgetLine(failure: TitleFailure): string {
+	return `Session title not generated: ${describeTitleFailure(failure)}. ${titleFailureAdvice(failure)}`;
 }
 
 function userIntent(rawInput: string): string {
@@ -600,7 +600,8 @@ export default function (pi: ExtensionAPI) {
 	let finalAssistantText = "";
 	let sessionFile: string | undefined;
 	// The failure warning above the editor stays until the session is named or left.
-	let failureWidgetShown = false;
+	// Holds the shown line, or undefined when no warning is shown.
+	let failureWidgetLine: string | undefined;
 	let leavingSession = false;
 	const tools = new Set<string>();
 	const paths = new Set<string>();
@@ -762,14 +763,14 @@ export default function (pi: ExtensionAPI) {
 
 	function showFailureWidget(ctx: ExtensionContext, failure: TitleFailure) {
 		// One key, so a later failure replaces the line instead of adding one.
-		ctx.ui.setWidget(FAILURE_WIDGET_KEY, titleFailureWidgetLines(failure), { placement: "aboveEditor" });
-		failureWidgetShown = true;
+		failureWidgetLine = titleFailureWidgetLine(failure);
+		ctx.ui.setWidget(FAILURE_WIDGET_KEY, [failureWidgetLine], { placement: "aboveEditor" });
 	}
 
 	function clearFailureWidget(ctx: ExtensionContext) {
-		if (!failureWidgetShown) return;
+		if (failureWidgetLine === undefined) return;
 		ctx.ui.setWidget(FAILURE_WIDGET_KEY, undefined);
-		failureWidgetShown = false;
+		failureWidgetLine = undefined;
 	}
 
 	async function runTitleOnce(ctx: ExtensionContext, evidence: TitleEvidence, sessionInfoId: string | undefined) {
@@ -809,7 +810,12 @@ export default function (pi: ExtensionAPI) {
 			const result = await generateTitle(ctx, buildConversationEvidence(ctx), "wholeSession");
 			if (!result.ok) {
 				// A retry after an automatic failure updates that warning line.
-				if (failureWidgetShown) {
+				if (failureWidgetLine !== undefined) {
+					// The same reason leaves the line unchanged, so say that the retry ran.
+					if (titleFailureWidgetLine(result.failure) === failureWidgetLine) {
+						ctx.ui.notify(`Retry failed: ${describeTitleFailure(result.failure)}.`, "warning");
+						return;
+					}
 					showFailureWidget(ctx, result.failure);
 					return;
 				}
@@ -832,7 +838,7 @@ export default function (pi: ExtensionAPI) {
 		firstRunStarted = false;
 		finalAssistantText = "";
 		sessionFile = ctx.sessionManager.getSessionFile();
-		failureWidgetShown = false;
+		failureWidgetLine = undefined;
 		leavingSession = false;
 		tools.clear();
 		paths.clear();

@@ -1221,6 +1221,28 @@ describe("automatic naming failure warning above the editor", () => {
 		expect(harness.setNames).toEqual([]);
 	});
 
+	// Review finding: a retry that failed for the same reason left the screen
+	// unchanged, so the command looked like it never ran.
+	test("a /rename-session retry that fails for the same reason still tells the user it ran", async () => {
+		const harness = createHarness({ providerStopReason: "error", providerErrorMessage: "503 service unavailable" });
+
+		await harness.emit("session_start", { type: "session_start", reason: "startup" });
+		await runTurn(harness);
+		// The branch holds the first turn once it has run.
+		harness.setOptions({ branch: renameBranch });
+		await settle();
+		const before = shownLines(harness);
+		expect(before).toHaveLength(1);
+
+		await harness.invokeCommand("rename-session");
+
+		expect(shownLines(harness)).toEqual(before);
+		expect(harness.notifications).toHaveLength(1);
+		expect(harness.notifications[0]?.level).toBe("warning");
+		expect(harness.notifications[0]?.message).toContain("server error");
+		expect(harness.setNames).toEqual([]);
+	});
+
 	test("a successful /rename-session retry names the session and removes the warning", async () => {
 		const harness = createHarness({ providerStopReason: "error", providerErrorMessage: "503 service unavailable" });
 
