@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-01
+
 ### Changed
 
 #### `/rename-session` titles the whole session
